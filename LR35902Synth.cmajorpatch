@@ -1,0 +1,16 @@
+{
+  "CmajorVersion": 1,
+  "ID": "com.dmg306.lr35902synth",
+  "version": "1.0.0",
+  "name": "LR35902 Synth",
+  "description": "DMG-306: Game Boy LR35902 + TB-303 + Juno-60/106 Hybrid Synthesizer",
+  "category": "synth",
+  "manufacturer": "DMG-306",
+  "isInstrument": true,
+  "source": "LR35902Synth.cmajor",
+  "view": {
+    "src": "index.js",
+    "width": 780,
+    "height": 370
+  }
+}

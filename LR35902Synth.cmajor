@@ -1,0 +1,839 @@
+/*
+    LR35902 Synth (Ported from DMG-306 JSFX)
+    Game Boy LR35902 + Roland TB-303 + Roland Juno-60/106 Hybrid Synthesizer
+    - 8x Oversampled LR35902 Core & TB-303 ZDF Diode-Ladder Filter
+    - 2x Oversampled Juno-60/106 Stereo BBD Chorus (4-Point Catmull-Rom) & Master Saturation
+*/
+
+graph LR35902Synth [[ main ]]
+{
+    input event std::midi::Message midiIn [[ name: "MIDI In" ]];
+    output stream float<2> out [[ name: "Audio Out" ]];
+
+    // --- 1. LR35902 Pulse Channels (Osc 1 & Osc 2) ---
+    input event float duty1_base   [[ name: "Osc 1 Duty",       min: 0,    max: 3,     init: 1,    step: 1,    text: "12.5%|25%|50%|75%" ]];
+    input event float lvl1         [[ name: "Osc 1 Level",      min: 0.0,  max: 1.0,   init: 1.0,  step: 0.01 ]];
+    input event float sweep_shift  [[ name: "Osc 1 Sweep",      min: -3,   max: 3,     init: 0,    step: 1 ]];
+    input event float sweep_pace   [[ name: "Osc 1 Swp Pace",   min: 1,    max: 7,     init: 3,    step: 1 ]];
+
+    input event float duty2_base   [[ name: "Osc 2 Duty",       min: 0,    max: 3,     init: 2,    step: 1,    text: "12.5%|25%|50%|75%" ]];
+    input event float osc2_semi    [[ name: "Osc 2 Pitch",      min: -24,  max: 24,    init: 7,    step: 1,    unit: "st" ]];
+    input event float lvl2         [[ name: "Osc 2 Level",      min: 0.0,  max: 1.0,   init: 0.75, step: 0.01 ]];
+    input event float hw_quantize  [[ name: "11-Bit Quantize",  min: 0,    max: 1,     init: 1,    step: 1,    text: "Off|On" ]];
+
+    // --- 2. LR35902 Wave & Noise Channels (Osc 3 & Osc 4) ---
+    input event float wave_preset  [[ name: "Wave Preset",      min: 0,    max: 3,     init: 0,    step: 1,    text: "Triangle|Ramp Saw|Hollow Organ|Sync Pulse" ]];
+    input event float wave_shift_m [[ name: "Wave Vol Shift",   min: 0,    max: 3,     init: 0,    step: 1,    text: "Mute|100% (>>0)|50% (>>1)|25% (>>2)" ]];
+    input event float noise_7bit   [[ name: "Noise LFSR Mode",  min: 0,    max: 1,     init: 0,    step: 1,    text: "15-Bit White|7-Bit Metallic" ]];
+    input event float noise_r      [[ name: "Noise Divisor",    min: 0,    max: 7,     init: 2,    step: 1 ]];
+    input event float noise_s      [[ name: "Noise Shift",      min: 0,    max: 13,    init: 4,    step: 1 ]];
+    input event float lvl4         [[ name: "Noise Level",      min: 0.0,  max: 1.0,   init: 0.0,  step: 0.01 ]];
+
+    // --- 3. TB-303 ZDF Diode-Ladder Filter ---
+    input event float flt_cutoff   [[ name: "303 Cutoff",       min: 40.0, max: 14000.0, init: 950.0,  step: 1.0,  unit: "Hz" ]];
+    input event float flt_res      [[ name: "303 Resonance",    min: 0.0,  max: 0.98,    init: 0.45,   step: 0.01 ]];
+    input event float flt_env_mod  [[ name: "303 Env Mod",      min: 0.0,  max: 12000.0, init: 5500.0, step: 1.0,  unit: "Hz" ]];
+    input event float accent_amt   [[ name: "303 Accent",       min: 0.0,  max: 1.0,     init: 0.65,   step: 0.01 ]];
+    input event float flt_24db     [[ name: "303 Filter Slope", min: 0,    max: 1,       init: 0,      step: 1,    text: "18 dB/oct|24 dB/oct" ]];
+
+    // --- 4. Juno-60/106 Shared ADSR & LFO ---
+    input event float env_atk_ms   [[ name: "ADSR Attack",      min: 1.0,  max: 2000.0, init: 5.0,    step: 1.0,  unit: "ms" ]];
+    input event float env_dec_ms   [[ name: "ADSR Decay",       min: 1.0,  max: 4000.0, init: 260.0,  step: 1.0,  unit: "ms" ]];
+    input event float env_sus      [[ name: "ADSR Sustain",     min: 0.0,  max: 1.0,    init: 0.35,   step: 0.01 ]];
+    input event float env_rel_ms   [[ name: "ADSR Release",     min: 1.0,  max: 4000.0, init: 240.0,  step: 1.0,  unit: "ms" ]];
+    input event float vca_gate_m   [[ name: "VCA Mode",         min: 0,    max: 1,      init: 0,      step: 1,    text: "ADSR|Gate" ]];
+
+    input event float lfo_rate     [[ name: "LFO Rate",         min: 0.1,  max: 20.0,   init: 5.5,    step: 0.1,  unit: "Hz" ]];
+    input event float lfo_delay_ms [[ name: "LFO Delay",        min: 0.0,  max: 3000.0, init: 400.0,  step: 1.0,  unit: "ms" ]];
+    input event float lfo_pitch_d  [[ name: "LFO -> Pitch",     min: 0.0,  max: 1.0,    init: 0.08,   step: 0.01 ]];
+    input event float lfo_flt_d    [[ name: "LFO -> Filter",    min: 0.0,  max: 1.0,    init: 0.25,   step: 0.01 ]];
+    input event float lfo_duty_m   [[ name: "LFO -> Duty PWM",  min: 0,    max: 1,      init: 0,      step: 1,    text: "Off|On" ]];
+
+    // --- 5. Juno Pre-Chorus HPF, BBD Chorus & Master ---
+    input event float hpf_mode     [[ name: "Juno HPF",         min: 0,    max: 3,      init: 1,      step: 1,    text: "Bass +6dB|Flat|240Hz|520Hz" ]];
+    input event float chorus_mode  [[ name: "Juno Chorus",      min: 0,    max: 3,      init: 1,      step: 1,    text: "Off|Mode I|Mode II|I + II" ]];
+    input event float master_db    [[ name: "Master Output",    min: -36.0, max: 6.0,   init: -6.0,   step: 0.1,  unit: "dB" ]];
+
+    node synth = LR35902SynthProcessor;
+
+    connection
+    {
+        midiIn       -> synth.midiIn;
+        duty1_base   -> synth.duty1_base;
+        lvl1         -> synth.lvl1;
+        sweep_shift  -> synth.sweep_shift;
+        sweep_pace   -> synth.sweep_pace;
+        duty2_base   -> synth.duty2_base;
+        osc2_semi    -> synth.osc2_semi;
+        lvl2         -> synth.lvl2;
+        hw_quantize  -> synth.hw_quantize;
+        wave_preset  -> synth.wave_preset;
+        wave_shift_m -> synth.wave_shift_m;
+        noise_7bit   -> synth.noise_7bit;
+        noise_r      -> synth.noise_r;
+        noise_s      -> synth.noise_s;
+        lvl4         -> synth.lvl4;
+        flt_cutoff   -> synth.flt_cutoff;
+        flt_res      -> synth.flt_res;
+        flt_env_mod  -> synth.flt_env_mod;
+        accent_amt   -> synth.accent_amt;
+        flt_24db     -> synth.flt_24db;
+        env_atk_ms   -> synth.env_atk_ms;
+        env_dec_ms   -> synth.env_dec_ms;
+        env_sus      -> synth.env_sus;
+        env_rel_ms   -> synth.env_rel_ms;
+        vca_gate_m   -> synth.vca_gate_m;
+        lfo_rate     -> synth.lfo_rate;
+        lfo_delay_ms -> synth.lfo_delay_ms;
+        lfo_pitch_d  -> synth.lfo_pitch_d;
+        lfo_flt_d    -> synth.lfo_flt_d;
+        lfo_duty_m   -> synth.lfo_duty_m;
+        hpf_mode     -> synth.hpf_mode;
+        chorus_mode  -> synth.chorus_mode;
+        master_db    -> synth.master_db;
+
+        synth.out    -> out;
+    }
+}
+
+processor LR35902SynthProcessor
+{
+    input event std::midi::Message midiIn;
+    output stream float<2> out;
+
+    input event float duty1_base;
+    input event float lvl1;
+    input event float sweep_shift;
+    input event float sweep_pace;
+
+    input event float duty2_base;
+    input event float osc2_semi;
+    input event float lvl2;
+    input event float hw_quantize;
+
+    input event float wave_preset;
+    input event float wave_shift_m;
+    input event float noise_7bit;
+    input event float noise_r;
+    input event float noise_s;
+    input event float lvl4;
+
+    input event float flt_cutoff;
+    input event float flt_res;
+    input event float flt_env_mod;
+    input event float accent_amt;
+    input event float flt_24db;
+
+    input event float env_atk_ms;
+    input event float env_dec_ms;
+    input event float env_sus;
+    input event float env_rel_ms;
+    input event float vca_gate_m;
+
+    input event float lfo_rate;
+    input event float lfo_delay_ms;
+    input event float lfo_pitch_d;
+    input event float lfo_flt_d;
+    input event float lfo_duty_m;
+
+    input event float hpf_mode;
+    input event float chorus_mode;
+    input event float master_db;
+
+    let NUM_VOICES = 6;
+    let OVERSAMPLE = 8;    // 8x core oversampling removes 303 diode & edge foldover while keeping chip stepping
+    let POST_OS    = 2;    // 2x oversampling for BBD chorus & master saturation
+    let BBD_LEN    = 8192;
+    let BBD_MASK   = 8191;
+    let TWO_PI     = float (twoPi);
+
+    struct Voice
+    {
+        bool active;
+        int note;
+        float vel;
+        float accentFlag;
+        float p1;
+        float f1Swept;
+        float sweepTick;
+        float p2;
+        float p3;
+        int lfsr;
+        float noisePhase;
+        int noiseBit;
+        float dmgY1;
+        float dmgX1;
+        int envStage; // 0=off, 1=atk, 2=dec, 3=sus, 4=rel
+        float envVal;
+        float lfoDelayRamp;
+        float zdf1;
+        float zdf2;
+        float zdf3;
+        float zdf4;
+        int age;
+        float accEnv;
+    }
+
+    Voice[NUM_VOICES] voices;
+    int[32] waveTable;
+    float[BBD_LEN] bbdBufL;
+    float[BBD_LEN] bbdBufR;
+
+    int voiceCounter = 0;
+    float lfoPhase = 0.0f;
+    float hpfX1 = 0.0f;
+    float hpfY1 = 0.0f;
+    float bassLp = 0.0f;
+    float prevHpf = 0.0f;
+
+    // 2x Oversampled Stereo BBD Chorus State (from YM2610)
+    int bbdWrite = 0;
+    float bbdLfo1 = 0.0f;
+    float bbdLfo2 = 0.25f;
+    float bbdLp1L = 0.0f, bbdLp2L = 0.0f;
+    float bbdLp1R = 0.0f, bbdLp2R = 0.0f;
+    float smoothChorusEn = 1.0f;
+
+    // 8x Oversampling 6th-Order Butterworth Anti-Aliasing Filter (3 cascaded biquads)
+    float b0_1 = 0.0f, b1_1 = 0.0f, b2_1 = 0.0f, a1_1 = 0.0f, a2_1 = 0.0f;
+    float b0_2 = 0.0f, b1_2 = 0.0f, b2_2 = 0.0f, a1_2 = 0.0f, a2_2 = 0.0f;
+    float b0_3 = 0.0f, b1_3 = 0.0f, b2_3 = 0.0f, a1_3 = 0.0f, a2_3 = 0.0f;
+    float aa1X1 = 0.0f, aa1X2 = 0.0f, aa1Y1 = 0.0f, aa1Y2 = 0.0f;
+    float aa2X1 = 0.0f, aa2X2 = 0.0f, aa2Y1 = 0.0f, aa2Y2 = 0.0f;
+    float aa3X1 = 0.0f, aa3X2 = 0.0f, aa3Y1 = 0.0f, aa3Y2 = 0.0f;
+
+    // 2x Post-Stage 4th-Order Butterworth Anti-Aliasing Filter (for BBD & Master Saturation)
+    float pb0_1 = 0.0f, pb1_1 = 0.0f, pb2_1 = 0.0f, pa1_1 = 0.0f, pa2_1 = 0.0f;
+    float pb0_2 = 0.0f, pb1_2 = 0.0f, pb2_2 = 0.0f, pa1_2 = 0.0f, pa2_2 = 0.0f;
+    float paa1X1L = 0.0f, paa1X2L = 0.0f, paa1Y1L = 0.0f, paa1Y2L = 0.0f;
+    float paa2X1L = 0.0f, paa2X2L = 0.0f, paa2Y1L = 0.0f, paa2Y2L = 0.0f;
+    float paa1X1R = 0.0f, paa1X2R = 0.0f, paa1Y1R = 0.0f, paa1Y2R = 0.0f;
+    float paa2X1R = 0.0f, paa2X2R = 0.0f, paa2Y1R = 0.0f, paa2Y2R = 0.0f;
+
+    // Parameter state with JSFX defaults
+    int pDuty1 = 1;
+    float pLvl1 = 1.0f;
+    int pSweepShift = 0;
+    float pSweepPace = 3.0f;
+
+    int pDuty2 = 2;
+    float pOsc2Semi = 7.0f;
+    float pLvl2 = 0.75f;
+    bool pHwQuantize = true;
+
+    int pWavePreset = 0;
+    int pWaveShiftM = 0;
+    bool pNoise7Bit = false;
+    int pNoiseR = 2;
+    int pNoiseS = 4;
+    float pLvl4 = 0.0f;
+
+    float pFltCutoff = 950.0f;
+    float pFltRes = 0.45f;
+    float pFltEnvMod = 5500.0f;
+    float pAccentAmt = 0.65f;
+    bool pFlt24dB = false;
+
+    float pEnvAtkMs = 5.0f;
+    float pEnvDecMs = 260.0f;
+    float pEnvSus = 0.35f;
+    float pEnvRelMs = 240.0f;
+    bool pVcaGateM = false;
+
+    float pLfoRate = 5.5f;
+    float pLfoDelayMs = 400.0f;
+    float pLfoPitchD = 0.08f;
+    float pLfoFltD = 0.25f;
+    bool pLfoDutyM = false;
+
+    int pHpfMode = 1;
+    int pChorusMode = 1;
+    float pMasterDb = -6.0f;
+
+    event duty1_base (float v)   { pDuty1 = int (floor (v + 0.5f)); }
+    event lvl1 (float v)         { pLvl1 = v; }
+    event sweep_shift (float v)  { pSweepShift = int (rint (v)); }
+    event sweep_pace (float v)   { pSweepPace = v; }
+    event duty2_base (float v)   { pDuty2 = int (floor (v + 0.5f)); }
+    event osc2_semi (float v)    { pOsc2Semi = v; }
+    event lvl2 (float v)         { pLvl2 = v; }
+    event hw_quantize (float v)  { pHwQuantize = v >= 0.5f; }
+    event wave_preset (float v)  { pWavePreset = int (floor (v + 0.5f)); loadWavetable (pWavePreset); }
+    event wave_shift_m (float v) { pWaveShiftM = int (floor (v + 0.5f)); }
+    event noise_7bit (float v)   { pNoise7Bit = v >= 0.5f; }
+    event noise_r (float v)      { pNoiseR = int (floor (v + 0.5f)); }
+    event noise_s (float v)      { pNoiseS = int (floor (v + 0.5f)); }
+    event lvl4 (float v)         { pLvl4 = v; }
+    event flt_cutoff (float v)   { pFltCutoff = v; }
+    event flt_res (float v)      { pFltRes = v; }
+    event flt_env_mod (float v)  { pFltEnvMod = v; }
+    event accent_amt (float v)   { pAccentAmt = v; }
+    event flt_24db (float v)     { pFlt24dB = v >= 0.5f; }
+    event env_atk_ms (float v)   { pEnvAtkMs = v; }
+    event env_dec_ms (float v)   { pEnvDecMs = v; }
+    event env_sus (float v)      { pEnvSus = v; }
+    event env_rel_ms (float v)   { pEnvRelMs = v; }
+    event vca_gate_m (float v)   { pVcaGateM = v >= 0.5f; }
+    event lfo_rate (float v)     { pLfoRate = v; }
+    event lfo_delay_ms (float v) { pLfoDelayMs = v; }
+    event lfo_pitch_d (float v)  { pLfoPitchD = v; }
+    event lfo_flt_d (float v)    { pLfoFltD = v; }
+    event lfo_duty_m (float v)   { pLfoDutyM = v >= 0.5f; }
+    event hpf_mode (float v)     { pHpfMode = int (floor (v + 0.5f)); }
+    event chorus_mode (float v)  { pChorusMode = int (floor (v + 0.5f)); }
+    event master_db (float v)    { pMasterDb = v; }
+
+    float msToCoeffRate (float ms, float sr)
+    {
+        float clamped = max (0.5f, ms);
+        return 1.0f - exp (-1.0f / (clamped * 0.001f * sr));
+    }
+
+    float fastTanh (float x)
+    {
+        float xc = clamp (x, -10.0f, 10.0f);
+        float ex = exp (2.0f * xc);
+        return (ex - 1.0f) / (ex + 1.0f);
+    }
+
+    // Smooth analog-style triangle wave with slightly rounded peaks (no harsh slope snap)
+    float softTriangle (float phase)
+    {
+        float tri = 1.0f - 4.0f * abs (phase - 0.5f);
+        return tri * (1.08f - 0.14f * tri * tri);
+    }
+
+    // 4-point Catmull-Rom cubic interpolation for smooth, click-free BBD delay reads
+    float catmullRom (float ym1, float y0, float yp1, float yp2, float t)
+    {
+        float c0 = y0;
+        float c1 = 0.5f * (yp1 - ym1);
+        float c2 = ym1 - 2.5f * y0 + 2.0f * yp1 - 0.5f * yp2;
+        float c3 = 0.5f * (yp2 - ym1) + 1.5f * (y0 - yp1);
+        return ((c3 * t + c2) * t + c1) * t + c0;
+    }
+
+    void calcAaFilter()
+    {
+        float srate = float (processor.frequency);
+        float fc = min (19500.0f, srate * 0.43f);
+
+        // 1. 6th-order Butterworth decimation filter for 8x core oversampling
+        float osRate = srate * float (OVERSAMPLE);
+        float w0 = TWO_PI * fc / osRate;
+        float cosW0 = cos (w0);
+        float sinW0 = sin (w0);
+
+        float alpha1 = sinW0 / (2.0f * 0.5176381f);
+        float a0_1 = 1.0f + alpha1;
+        b0_1 = ((1.0f - cosW0) * 0.5f) / a0_1;
+        b1_1 = (1.0f - cosW0) / a0_1;
+        b2_1 = b0_1;
+        a1_1 = (-2.0f * cosW0) / a0_1;
+        a2_1 = (1.0f - alpha1) / a0_1;
+
+        float alpha2 = sinW0 / (2.0f * 0.7071068f);
+        float a0_2 = 1.0f + alpha2;
+        b0_2 = ((1.0f - cosW0) * 0.5f) / a0_2;
+        b1_2 = (1.0f - cosW0) / a0_2;
+        b2_2 = b0_2;
+        a1_2 = (-2.0f * cosW0) / a0_2;
+        a2_2 = (1.0f - alpha2) / a0_2;
+
+        float alpha3 = sinW0 / (2.0f * 1.9318517f);
+        float a0_3 = 1.0f + alpha3;
+        b0_3 = ((1.0f - cosW0) * 0.5f) / a0_3;
+        b1_3 = (1.0f - cosW0) / a0_3;
+        b2_3 = b0_3;
+        a1_3 = (-2.0f * cosW0) / a0_3;
+        a2_3 = (1.0f - alpha3) / a0_3;
+
+        // 2. 4th-order Butterworth decimation filter for 2x post-stage (BBD + Master Saturation)
+        float postRate = srate * float (POST_OS);
+        float pw0 = TWO_PI * fc / postRate;
+        float pCosW0 = cos (pw0);
+        float pSinW0 = sin (pw0);
+
+        float pAlpha1 = pSinW0 / (2.0f * 0.5411961f);
+        float pa0_1 = 1.0f + pAlpha1;
+        pb0_1 = ((1.0f - pCosW0) * 0.5f) / pa0_1;
+        pb1_1 = (1.0f - pCosW0) / pa0_1;
+        pb2_1 = pb0_1;
+        pa1_1 = (-2.0f * pCosW0) / pa0_1;
+        pa2_1 = (1.0f - pAlpha1) / pa0_1;
+
+        float pAlpha2 = pSinW0 / (2.0f * 1.3065630f);
+        float pa0_2 = 1.0f + pAlpha2;
+        pb0_2 = ((1.0f - pCosW0) * 0.5f) / pa0_2;
+        pb1_2 = (1.0f - pCosW0) / pa0_2;
+        pb2_2 = pb0_2;
+        pa1_2 = (-2.0f * pCosW0) / pa0_2;
+        pa2_2 = (1.0f - pAlpha2) / pa0_2;
+    }
+
+    void init()
+    {
+        for (int i = 0; i < NUM_VOICES; ++i)
+        {
+            voices.at (i).active = false;
+            voices.at (i).lfsr = 0x7FFF;
+        }
+        loadWavetable (0);
+        calcAaFilter();
+    }
+
+    float dmgQuantizeFreq (float freqHz)
+    {
+        float fClamped = clamp (freqHz, 64.0f, 65536.0f);
+        float xReg = floor (2048.0f - (131072.0f / fClamped) + 0.5f);
+        xReg = clamp (xReg, 0.0f, 2046.0f);
+        return 131072.0f / (2048.0f - xReg);
+    }
+
+    void loadWavetable (int preset)
+    {
+        if (preset == 0)
+        {
+            for (int k = 0; k < 16; ++k)
+            {
+                waveTable.at (k) = k;
+                waveTable.at (k + 16) = 15 - k;
+            }
+        }
+        else if (preset == 1)
+        {
+            for (int k = 0; k < 32; ++k)
+                waveTable.at (k) = int (floor (float (k) * 0.5f));
+        }
+        else if (preset == 2)
+        {
+            for (int k = 0; k < 32; ++k)
+            {
+                float fk = float (k);
+                float sVal = sin (TWO_PI * fk / 32.0f)
+                           + 0.55f * sin (2.0f * TWO_PI * fk / 32.0f)
+                           + 0.35f * sin (3.0f * TWO_PI * fk / 32.0f);
+                waveTable.at (k) = clamp (int (floor ((sVal * 0.55f + 0.5f) * 15.99f)), 0, 15);
+            }
+        }
+        else
+        {
+            for (int k = 0; k < 32; ++k)
+            {
+                float fk = float (k);
+                float sVal = sin (TWO_PI * 3.0f * fk / 32.0f) * (1.0f - fk / 32.0f);
+                waveTable.at (k) = clamp (int (floor ((sVal * 0.65f + 0.5f) * 15.99f)), 0, 15);
+            }
+        }
+    }
+
+    int evalDmgPulse (int step8, int dutyMode)
+    {
+        if (dutyMode == 0) return (step8 == 0) ? 1 : 0;
+        if (dutyMode == 1) return (step8 < 2) ? 1 : 0;
+        if (dutyMode == 2) return (step8 < 4) ? 1 : 0;
+        return (step8 < 6) ? 1 : 0;
+    }
+
+    event midiIn (std::midi::Message msg)
+    {
+        if (msg.isNoteOn())
+        {
+            int note = msg.getNoteNumber();
+            float vel = float (msg.getVelocity()) / 127.0f;
+
+            int targetIdx = -1;
+            int oldestAge = 2147483647;
+            int oldestIdx = 0;
+
+            for (int i = 0; i < NUM_VOICES; ++i)
+            {
+                if (!voices.at (i).active && targetIdx == -1)
+                    targetIdx = i;
+                if (voices.at (i).age < oldestAge)
+                {
+                    oldestAge = voices.at (i).age;
+                    oldestIdx = i;
+                }
+            }
+
+            if (targetIdx == -1)
+                targetIdx = oldestIdx;
+
+            voiceCounter += 1;
+            float baseF = 440.0f * pow (2.0f, (float (note) - 69.0f) / 12.0f);
+
+            voices.at (targetIdx).active = true;
+            voices.at (targetIdx).note = note;
+            voices.at (targetIdx).vel = vel;
+            voices.at (targetIdx).accentFlag = (vel > 0.78f) ? 1.0f : 0.0f;
+            voices.at (targetIdx).p1 = 0.0f;
+            voices.at (targetIdx).f1Swept = baseF;
+            voices.at (targetIdx).sweepTick = 0.0f;
+            voices.at (targetIdx).p2 = 0.0f;
+            voices.at (targetIdx).p3 = 0.0f;
+            voices.at (targetIdx).lfsr = 0x7FFF;
+            voices.at (targetIdx).noisePhase = 0.0f;
+            voices.at (targetIdx).envStage = 1;
+            voices.at (targetIdx).lfoDelayRamp = 0.0f;
+            voices.at (targetIdx).age = voiceCounter;
+            voices.at (targetIdx).accEnv = (vel > 0.78f) ? 1.0f : 0.0f;
+        }
+        else if (msg.isNoteOff())
+        {
+            int note = msg.getNoteNumber();
+            for (int i = 0; i < NUM_VOICES; ++i)
+            {
+                if (voices.at (i).active && voices.at (i).note == note && voices.at (i).envStage != 4)
+                    voices.at (i).envStage = 4;
+            }
+        }
+        else if (msg.isAllNotesOff())
+        {
+            for (int i = 0; i < NUM_VOICES; ++i)
+            {
+                voices.at (i).active = false;
+                voices.at (i).envVal = 0.0f;
+            }
+        }
+    }
+
+    void main()
+    {
+        loop
+        {
+            float sr       = float (processor.frequency);
+            float osRate   = sr * float (OVERSAMPLE);
+            float postRate = sr * float (POST_OS);
+
+            float envAtk        = msToCoeffRate (pEnvAtkMs, osRate);
+            float envDec        = msToCoeffRate (pEnvDecMs, osRate);
+            float envRel        = msToCoeffRate (pEnvRelMs, osRate);
+            float accDecayCoeff = msToCoeffRate (160.0f, osRate);
+            float lfoDelayStep  = (pLfoDelayMs <= 1.0f) ? 1.0f : (1.0f / (pLfoDelayMs * 0.001f * osRate));
+
+            float dmgHpAlpha  = exp (-TWO_PI * 10.0f / osRate);
+            float hpfHz       = (pHpfMode == 2) ? 240.0f : (pHpfMode == 3 ? 520.0f : 20.0f);
+            float junoHpAlpha = exp (-TWO_PI * hpfHz / sr);
+            float bassLpAlpha = 1.0f - exp (-TWO_PI * 110.0f / sr);
+
+            float rDiv         = (pNoiseR == 0) ? 0.5f : float (pNoiseR);
+            float noiseClockHz = 524288.0f / rDiv / pow (2.0f, float (pNoiseS + 1));
+            float masterGain   = pow (10.0f, pMasterDb / 20.0f);
+
+            float decMono = 0.0f;
+
+            // =================================================================
+            // 1. 8x OVERSAMPLED LR35902 CORE + TB-303 ZDF DIODE FILTER
+            // =================================================================
+            for (int step = 0; step < OVERSAMPLE; ++step)
+            {
+                // Global Juno LFO
+                lfoPhase += TWO_PI * pLfoRate / osRate;
+                if (lfoPhase >= TWO_PI) lfoPhase -= TWO_PI;
+                float lfoRaw = sin (lfoPhase);
+
+                float voiceSum = 0.0f;
+
+                for (int i = 0; i < NUM_VOICES; ++i)
+                {
+                    if (voices.at (i).active)
+                    {
+                        // Juno LFO Delay Ramp per voice
+                        voices.at (i).lfoDelayRamp = min (1.0f, voices.at (i).lfoDelayRamp + lfoDelayStep);
+                        float lfoAmt = lfoRaw * voices.at (i).lfoDelayRamp;
+
+                        // Shared Juno ADSR Envelope
+                        int eStage = voices.at (i).envStage;
+                        float eVal = voices.at (i).envVal;
+                        if (eStage == 1)
+                        {
+                            eVal += envAtk * (1.05f - eVal);
+                            if (eVal >= 1.0f)
+                            {
+                                eVal = 1.0f;
+                                voices.at (i).envStage = 2;
+                            }
+                        }
+                        else if (eStage == 2)
+                        {
+                            eVal += envDec * (pEnvSus - eVal);
+                        }
+                        else if (eStage == 3)
+                        {
+                            eVal = pEnvSus;
+                        }
+                        else if (eStage == 4)
+                        {
+                            eVal += envRel * (0.0f - eVal);
+                            if (eVal < 0.0001f)
+                            {
+                                eVal = 0.0f;
+                                voices.at (i).active = false;
+                                voices.at (i).envStage = 0;
+                            }
+                        }
+                        voices.at (i).envVal = eVal;
+
+                        // 303 Accent Decay Envelope
+                        voices.at (i).accEnv += accDecayCoeff * (0.0f - voices.at (i).accEnv);
+                        float accBoost = voices.at (i).accEnv * pAccentAmt;
+
+                        // LR35902 Hardware Pitch-Sweep Unit on Osc 1 (128 Hz Frame Sequencer)
+                        if (pSweepShift != 0)
+                        {
+                            voices.at (i).sweepTick += 128.0f / osRate;
+                            if (voices.at (i).sweepTick >= pSweepPace)
+                            {
+                                voices.at (i).sweepTick -= pSweepPace;
+                                int shN = abs (pSweepShift);
+                                float deltaF = voices.at (i).f1Swept / pow (2.0f, float (shN));
+                                if (pSweepShift > 0)
+                                    voices.at (i).f1Swept = min (16000.0f, voices.at (i).f1Swept + deltaF);
+                                else
+                                    voices.at (i).f1Swept = max (32.0f, voices.at (i).f1Swept - deltaF);
+                            }
+                        }
+
+                        // Pitch + LFO Pitch Mod + Optional 11-Bit LR35902 Divider Quantization
+                        float pitchModRatio = pow (2.0f, (lfoAmt * pLfoPitchD * 2.0f) / 12.0f);
+                        float f1 = voices.at (i).f1Swept * pitchModRatio;
+                        float f2 = (440.0f * pow (2.0f, (float (voices.at (i).note) + pOsc2Semi - 69.0f) / 12.0f)) * pitchModRatio;
+                        float f3 = (440.0f * pow (2.0f, (float (voices.at (i).note) - 12.0f - 69.0f) / 12.0f)) * pitchModRatio;
+
+                        if (pHwQuantize)
+                        {
+                            f1 = dmgQuantizeFreq (f1);
+                            f2 = dmgQuantizeFreq (f2);
+                            f3 = dmgQuantizeFreq (f3);
+                        }
+
+                        // LFO Duty-Cycle Step Switching
+                        int d1 = pDuty1;
+                        int d2 = pDuty2;
+                        if (pLfoDutyM)
+                        {
+                            int dOffset = int (floor ((lfoAmt + 1.0f) * 1.99f));
+                            d1 = (pDuty1 + dOffset) & 3;
+                            d2 = (pDuty2 + dOffset) & 3;
+                        }
+
+                        // Channel 1 & Channel 2: 8-Step Pulse Accumulators
+                        float p1 = voices.at (i).p1 + (f1 * 8.0f) / osRate;
+                        if (p1 >= 8.0f) p1 -= 8.0f * floor (p1 * 0.125f);
+                        voices.at (i).p1 = p1;
+                        int dac1 = evalDmgPulse (int (floor (p1)), d1) * int (floor (pLvl1 * 15.99f));
+
+                        float p2 = voices.at (i).p2 + (f2 * 8.0f) / osRate;
+                        if (p2 >= 8.0f) p2 -= 8.0f * floor (p2 * 0.125f);
+                        voices.at (i).p2 = p2;
+                        int dac2 = evalDmgPulse (int (floor (p2)), d2) * int (floor (pLvl2 * 15.99f));
+
+                        // Channel 3: 32-Step 4-Bit Wavetable with Bit-Shift Volume
+                        float p3 = voices.at (i).p3 + (f3 * 32.0f) / osRate;
+                        if (p3 >= 32.0f) p3 -= 32.0f * floor (p3 / 32.0f);
+                        voices.at (i).p3 = p3;
+                        int rawW = waveTable.at (int (floor (p3)) & 31);
+                        int dac3 = (pWaveShiftM == 0) ? 0 :
+                                   (pWaveShiftM == 1) ? rawW :
+                                   (pWaveShiftM == 2) ? (rawW >> 1) :
+                                                        (rawW >> 2);
+
+                        // Channel 4: Authentic 15-Bit / 7-Bit LFSR Noise Generator
+                        voices.at (i).noisePhase += noiseClockHz / osRate;
+                        while (voices.at (i).noisePhase >= 1.0f)
+                        {
+                            voices.at (i).noisePhase -= 1.0f;
+                            int lfsr = voices.at (i).lfsr;
+                            int xorBit = (lfsr ^ (lfsr >> 1)) & 1;
+                            lfsr = (lfsr >> 1) | (xorBit << 14);
+                            if (pNoise7Bit)
+                                lfsr = (lfsr & (0x7FFF - (1 << 6))) | (xorBit << 6);
+                            voices.at (i).lfsr = lfsr;
+                            voices.at (i).noiseBit = ((lfsr & 1) != 0) ? 0 : 1;
+                        }
+                        int dac4 = voices.at (i).noiseBit * int (floor (pLvl4 * 15.99f));
+
+                        // LR35902 4-Bit Unsigned DAC -> Bipolar Conversion & ~10 Hz AC-Coupled Output Droop
+                        float bipolarMix = ((float (dac1) - 7.5f) + (float (dac2) - 7.5f) + (float (dac3) - 7.5f) + (float (dac4) - 7.5f)) / 30.0f;
+                        float dmgOut = dmgHpAlpha * (voices.at (i).dmgY1 + bipolarMix - voices.at (i).dmgX1);
+                        voices.at (i).dmgX1 = bipolarMix;
+                        voices.at (i).dmgY1 = dmgOut;
+
+                        // Roland TB-303 ZDF Diode-Ladder Resonant Low-Pass Filter (8x Oversampled)
+                        float cutHz = pFltCutoff + (eVal * pFltEnvMod) + (accBoost * 3400.0f) + (lfoAmt * pLfoFltD * 3500.0f);
+                        cutHz = clamp (cutHz, 35.0f, osRate * 0.44f);
+
+                        float g = tan (float (pi) * cutHz / osRate);
+                        g = g / (1.0f + g);
+
+                        float resK = min (3.92f, (pFltRes + accBoost * 0.14f) * 3.85f);
+                        float z4 = voices.at (i).zdf4;
+                        float fb = fastTanh (z4 * resK + 0.08f * z4 * z4);
+                        float u  = fastTanh ((dmgOut * (1.35f + 0.5f * accBoost)) - fb);
+
+                        float g1 = pFlt24dB ? g : min (0.95f, g * 1.45f);
+                        voices.at (i).zdf1 += g1 * (u                   - voices.at (i).zdf1);
+                        voices.at (i).zdf2 += g  * (voices.at (i).zdf1 - voices.at (i).zdf2);
+                        voices.at (i).zdf3 += g  * (voices.at (i).zdf2 - voices.at (i).zdf3);
+                        voices.at (i).zdf4 += g  * (voices.at (i).zdf3 - voices.at (i).zdf4);
+
+                        float fltSig = pFlt24dB ? voices.at (i).zdf4 : (voices.at (i).zdf3 * 0.45f + voices.at (i).zdf4 * 0.55f);
+
+                        // Juno VCA
+                        float vcaEnv = pVcaGateM ? (eStage != 4 ? 1.0f : eVal) : eVal;
+                        voiceSum += fltSig * vcaEnv * (0.65f + 0.35f * voices.at (i).vel + 0.35f * accBoost);
+                    }
+                }
+
+                // 6th-Order Butterworth Anti-Aliasing Decimation Filter
+                float y1 = b0_1 * voiceSum + b1_1 * aa1X1 + b2_1 * aa1X2 - a1_1 * aa1Y1 - a2_1 * aa1Y2;
+                aa1X2 = aa1X1; aa1X1 = voiceSum;
+                aa1Y2 = aa1Y1; aa1Y1 = y1;
+
+                float y2 = b0_2 * y1 + b1_2 * aa2X1 + b2_2 * aa2X2 - a1_2 * aa2Y1 - a2_2 * aa2Y2;
+                aa2X2 = aa2X1; aa2X1 = y1;
+                aa2Y2 = aa2Y1; aa2Y1 = y2;
+
+                decMono = b0_3 * y2 + b1_3 * aa3X1 + b2_3 * aa3X2 - a1_3 * aa3Y1 - a2_3 * aa3Y2;
+                aa3X2 = aa3X1; aa3X1 = y2;
+                aa3Y2 = aa3Y1; aa3Y1 = decMono;
+            }
+
+            float monoBus = decMono * 0.42f;
+
+            // =================================================================
+            // 2. ROLAND JUNO STATIC NON-RESONANT HPF / BASS BOOST
+            // =================================================================
+            float hpfOut = monoBus;
+            if (pHpfMode == 0)
+            {
+                bassLp += bassLpAlpha * (monoBus - bassLp);
+                hpfOut = monoBus + bassLp * 0.95f;
+            }
+            else if (pHpfMode >= 2)
+            {
+                hpfOut = junoHpAlpha * (hpfY1 + monoBus - hpfX1);
+                hpfX1 = monoBus;
+                hpfY1 = hpfOut;
+            }
+
+            // =================================================================
+            // 3. 2x OVERSAMPLED JUNO-60/106 STEREO BBD CHORUS (FROM YM2610)
+            // =================================================================
+            float chorusSmoothC = msToCoeffRate (15.0f, postRate);
+            float bbdAlpha      = 1.0f - exp (-TWO_PI * min (9500.0f, sr * 0.40f) / postRate);
+            float targetEn      = (pChorusMode > 0) ? 1.0f : 0.0f;
+
+            float postOutL = 0.0f;
+            float postOutR = 0.0f;
+
+            for (int pStep = 0; pStep < POST_OS; ++pStep)
+            {
+                // Linear upsampling into 2x post-stage
+                float inSig = (pStep == 0) ? (0.5f * (prevHpf + hpfOut)) : hpfOut;
+
+                bbdBufL.at (bbdWrite) = inSig;
+                bbdBufR.at (bbdWrite) = inSig;
+
+                smoothChorusEn += chorusSmoothC * (targetEn - smoothChorusEn);
+                float wetMix = 0.50f * smoothChorusEn;
+
+                float outL = inSig;
+                float outR = inSig;
+
+                if (wetMix > 0.00001f)
+                {
+                    float modMs = 0.0f;
+                    if (pChorusMode == 1)
+                    {
+                        bbdLfo1 += 0.51f / postRate;
+                        if (bbdLfo1 >= 1.0f) bbdLfo1 -= 1.0f;
+                        modMs = 1.65f * softTriangle (bbdLfo1);
+                    }
+                    else if (pChorusMode == 2)
+                    {
+                        bbdLfo1 += 0.83f / postRate;
+                        if (bbdLfo1 >= 1.0f) bbdLfo1 -= 1.0f;
+                        modMs = 2.15f * softTriangle (bbdLfo1);
+                    }
+                    else if (pChorusMode == 3)
+                    {
+                        bbdLfo1 += 0.95f / postRate;
+                        if (bbdLfo1 >= 1.0f) bbdLfo1 -= 1.0f;
+                        bbdLfo2 += 6.80f / postRate;
+                        if (bbdLfo2 >= 1.0f) bbdLfo2 -= 1.0f;
+                        modMs = 0.85f * softTriangle (bbdLfo1) + 0.45f * softTriangle (bbdLfo2);
+                    }
+
+                    float delL = max (3.0f, (3.2f + modMs) * 0.001f * postRate);
+                    float delR = max (3.0f, (3.2f - modMs) * 0.001f * postRate);
+
+                    // Left 4-point Catmull-Rom read
+                    float rpL = float (bbdWrite) - delL;
+                    int ri0L  = int (floor (rpL));
+                    float rfL = rpL - float (ri0L);
+                    float rawBbdL = catmullRom (
+                        bbdBufL.at ((ri0L - 1) & BBD_MASK),
+                        bbdBufL.at ( ri0L      & BBD_MASK),
+                        bbdBufL.at ((ri0L + 1) & BBD_MASK),
+                        bbdBufL.at ((ri0L + 2) & BBD_MASK),
+                        rfL
+                    );
+
+                    // Right 4-point Catmull-Rom read
+                    float rpR = float (bbdWrite) - delR;
+                    int ri0R  = int (floor (rpR));
+                    float rfR = rpR - float (ri0R);
+                    float rawBbdR = catmullRom (
+                        bbdBufR.at ((ri0R - 1) & BBD_MASK),
+                        bbdBufR.at ( ri0R      & BBD_MASK),
+                        bbdBufR.at ((ri0R + 1) & BBD_MASK),
+                        bbdBufR.at ((ri0R + 2) & BBD_MASK),
+                        rfR
+                    );
+
+                    bbdLp1L += bbdAlpha * (rawBbdL - bbdLp1L);
+                    bbdLp2L += bbdAlpha * (bbdLp1L - bbdLp2L);
+
+                    bbdLp1R += bbdAlpha * (rawBbdR - bbdLp1R);
+                    bbdLp2R += bbdAlpha * (bbdLp1R - bbdLp2R);
+
+                    float wetBbdL = fastTanh (bbdLp2L * 1.15f);
+                    float wetBbdR = fastTanh (bbdLp2R * 1.15f);
+
+                    outL = inSig * (1.0f - wetMix) + wetBbdL * wetMix;
+                    outR = inSig * (1.0f - wetMix) + wetBbdR * wetMix;
+                }
+
+                bbdWrite = (bbdWrite + 1) & BBD_MASK;
+
+                // 2x Oversampled Master Saturation
+                float satL = fastTanh (outL * masterGain);
+                float satR = fastTanh (outR * masterGain);
+
+                // 4th-Order Butterworth Decimation Filter
+                float py1L = pb0_1 * satL + pb1_1 * paa1X1L + pb2_1 * paa1X2L - pa1_1 * paa1Y1L - pa2_1 * paa1Y2L;
+                paa1X2L = paa1X1L; paa1X1L = satL;
+                paa1Y2L = paa1Y1L; paa1Y1L = py1L;
+
+                postOutL = pb0_2 * py1L + pb1_2 * paa2X1L + pb2_2 * paa2X2L - pa1_2 * paa2Y1L - pa2_2 * paa2Y2L;
+                paa2X2L = paa2X1L; paa2X1L = py1L;
+                paa2Y2L = paa2Y1L; paa2Y1L = postOutL;
+
+                float py1R = pb0_1 * satR + pb1_1 * paa1X1R + pb2_1 * paa1X2R - pa1_1 * paa1Y1R - pa2_1 * paa1Y2R;
+                paa1X2R = paa1X1R; paa1X1R = satR;
+                paa1Y2R = paa1Y1R; paa1Y1R = py1R;
+
+                postOutR = pb0_2 * py1R + pb1_2 * paa2X1R + pb2_2 * paa2X2R - pa1_2 * paa2Y1R - pa2_2 * paa2Y2R;
+                paa2X2R = paa2X1R; paa2X1R = py1R;
+                paa2Y2R = paa2Y1R; paa2Y1R = postOutR;
+            }
+
+            prevHpf = hpfOut;
+
+            out <- float<2> (postOutL, postOutR);
+            advance();
+        }
+    }
+}
